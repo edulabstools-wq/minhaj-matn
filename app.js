@@ -37,8 +37,29 @@ const std = (s) => s.replace(/\ufd5f/g, '﴿').replace(/\ufd5e/g, '﴾').replace
 /* for search: letters only, with the spellings people type (full: a dagger alif counts as an alif) */
 const bare = (s, full) => s.replace(/\u06e7/g, 'ي').replace(/([وى]?)\u0670/g, (m, c) => (full ? 'ا' : c)).replace(/ٱ/g, 'ا').replace(/[^ء-ي]|ـ/g, '').replace(/[أإآ]/g, 'ا').replace(/ءا/g, 'ا').replace(/ى|ئ/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و');
 
+/* The reader's place, repetition counts and text size stay on their own device. Saved data that no longer fits the text is dropped. */
+const STORE = 'minhaj-matn';
+function load() {
+  const out = {};
+  try {
+    const d = JSON.parse(localStorage.getItem(STORE)) || {}, all = matn().ch;
+    const has = (ci, kind, ii) => (kind === 'v' || kind === 'h') && !!(all[ci] && all[ci][kind][ii]);
+    if (Number.isInteger(d.ci) && Number.isInteger(d.ii) && has(d.ci, d.kind, d.ii)) Object.assign(out, { ci: d.ci, kind: d.kind, ii: d.ii });
+    if (Number.isInteger(d.zoom) && ZOOM[d.zoom]) out.zoom = d.zoom;
+    out.reps = {};
+    Object.entries(d.reps || {}).forEach(([key, n]) => {
+      const m = /^(\d+)([vh])(\d+)$/.exec(key);
+      if (m && has(m[1], m[2], m[3]) && Number.isInteger(n) && n > 0) out.reps[key] = n;
+    });
+  } catch (e) { /* storage blocked or unreadable: start afresh */ }
+  return out;
+}
+function save({ ci, kind, ii, zoom, reps }) {
+  try { localStorage.setItem(STORE, JSON.stringify({ ci, kind, ii, zoom, reps })); } catch (e) { /* storage blocked or full */ }
+}
+
 class App extends Component {
-  state = { view: 'stage', ci: 0, kind: 'v', ii: 0, mode: 'read', shown: 0, peek: {}, odd: false, zoom: 2, reps: {}, q: '', menu: false, intro: 0, full: false, hafs: true };
+  state = { view: 'stage', ci: 0, kind: 'v', ii: 0, mode: 'read', shown: 0, peek: {}, odd: false, zoom: 2, reps: {}, q: '', menu: false, intro: 0, full: false, hafs: true, ...load() };
 
   setPane = (el) => { this.pane = el; };
   setStrip = (el) => { this.strip = el; };
@@ -49,7 +70,7 @@ class App extends Component {
     const f = document.fonts;
     if (f && f.load) f.load('30px "KFGQPC Hafs"', 'ب').then((r) => { if (!r.length) this.setState({ hafs: false }); }, () => this.setState({ hafs: false }));
   }
-  componentDidUpdate() { this.place(); }
+  componentDidUpdate() { this.place(); save(this.state); }
   /* after a move: back to the top of the text, and keep the current number and chapter in sight */
   place() {
     const s = this.state, key = [s.view, s.ci, s.kind, s.ii, s.intro].join();
