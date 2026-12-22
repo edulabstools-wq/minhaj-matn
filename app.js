@@ -37,29 +37,40 @@ const std = (s) => s.replace(/\ufd5f/g, '﴿').replace(/\ufd5e/g, '﴾').replace
 /* for search: letters only, with the spellings people type (full: a dagger alif counts as an alif) */
 const bare = (s, full) => s.replace(/\u06e7/g, 'ي').replace(/([وى]?)\u0670/g, (m, c) => (full ? 'ا' : c)).replace(/ٱ/g, 'ا').replace(/[^ء-ي]|ـ/g, '').replace(/[أإآ]/g, 'ا').replace(/ءا/g, 'ا').replace(/ى|ئ/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و');
 
-/* The reader's place, repetition counts and text size stay on their own device. Saved data that no longer fits the text is dropped. */
+/* days are whole numbers on the reader's own calendar */
+const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 864e5);
+const ago = (day) => { const n = today() - day; return n <= 0 ? 'اليوم' : n === 1 ? 'أمس' : 'قبل ' + count(n, '', 'يومين', 'أيام', 'يومًا'); };
+const nRevision = (n) => count(n, 'مراجعة واحدة', 'مراجعتان', 'مراجعات', 'مراجعة');
+/* tracking: done[item] = { m: the day it was memorised (0: not marked), r: the days it was revised, oldest first } */
+const NONE = { m: 0, r: [] };
+
+/* The reader's place, tracking, repetition counts and text size stay on their own device. Saved data that no longer fits the text is dropped. */
 const STORE = 'minhaj-matn';
 function load() {
   const out = {};
   try {
-    const d = JSON.parse(localStorage.getItem(STORE)) || {}, all = matn().ch;
+    const d = JSON.parse(localStorage.getItem(STORE)), all = matn().ch;
     const has = (ci, kind, ii) => (kind === 'v' || kind === 'h') && !!(all[ci] && all[ci][kind][ii]);
+    if (!d) return out;
     if (Number.isInteger(d.ci) && Number.isInteger(d.ii) && has(d.ci, d.kind, d.ii)) Object.assign(out, { ci: d.ci, kind: d.kind, ii: d.ii });
     if (Number.isInteger(d.zoom) && ZOOM[d.zoom]) out.zoom = d.zoom;
+    const known = (key) => { const m = /^(\d+)([vh])(\d+)$/.exec(key); return !!m && has(m[1], m[2], m[3]); };
+    const day = (n) => Number.isInteger(n) && n > 0;
     out.reps = {};
-    Object.entries(d.reps || {}).forEach(([key, n]) => {
-      const m = /^(\d+)([vh])(\d+)$/.exec(key);
-      if (m && has(m[1], m[2], m[3]) && Number.isInteger(n) && n > 0) out.reps[key] = n;
-    });
+    Object.entries(d.reps || {}).forEach(([key, n]) => { if (known(key) && day(n)) out.reps[key] = n; });
+    out.done = {};
+    Object.entries(d.done || {}).forEach(([key, x]) => { if (known(key) && x) out.done[key] = { m: day(x.m) ? x.m : 0, r: Array.isArray(x.r) ? x.r.filter(day) : [] }; });
   } catch (e) { /* storage blocked or unreadable: start afresh */ }
   return out;
 }
-function save({ ci, kind, ii, zoom, reps }) {
-  try { localStorage.setItem(STORE, JSON.stringify({ ci, kind, ii, zoom, reps })); } catch (e) { /* storage blocked or full */ }
+function save({ ci, kind, ii, zoom, reps, done }) {
+  try { localStorage.setItem(STORE, JSON.stringify({ ci, kind, ii, zoom, reps, done })); } catch (e) { /* storage blocked or full */ }
 }
 
+const tick = html`<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8.5" stroke="currentColor" stroke-width="2"></circle><path class="tick" d="M6 10.4l2.8 2.8L14.2 7.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg>`;
+
 class App extends Component {
-  state = { view: 'stage', ci: 0, kind: 'v', ii: 0, mode: 'read', shown: 0, peek: {}, odd: false, zoom: 2, reps: {}, q: '', menu: false, intro: 0, full: false, hafs: true, ...load() };
+  state = { view: 'stage', ci: 0, kind: 'v', ii: 0, mode: 'read', shown: 0, peek: {}, odd: false, zoom: 2, reps: {}, done: {}, q: '', menu: false, intro: 0, full: false, hafs: true, ...load() };
 
   setPane = (el) => { this.pane = el; };
   setStrip = (el) => { this.strip = el; };
@@ -67,10 +78,22 @@ class App extends Component {
 
   componentDidMount() {
     this.place();
+    addEventListener('storage', (e) => { if (e.key === STORE) this.sync(); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) this.sync(); });
     const f = document.fonts;
     if (f && f.load) f.load('30px "KFGQPC Hafs"', 'ب').then((r) => { if (!r.length) this.setState({ hafs: false }); }, () => this.setState({ hafs: false }));
   }
-  componentDidUpdate() { this.place(); save(this.state); }
+  componentDidUpdate() {
+    this.place();
+    if (this.synced) this.synced = false; else save(this.state);
+  }
+  /* the site may be open in two tabs: take what the other one tracked, so neither overwrites it */
+  sync() {
+    const { done, reps } = load();
+    if (!done) return;
+    this.synced = true;
+    this.setState({ done, reps });
+  }
   /* after a move: back to the top of the text, and keep the current number and chapter in sight */
   place() {
     const s = this.state, key = [s.view, s.ci, s.kind, s.ii, s.intro].join();
@@ -112,11 +135,40 @@ class App extends Component {
     });
   };
 
+  track(key, change) { this.setState((s) => ({ done: { ...s.done, [key]: { ...NONE, ...s.done[key], ...change(s.done[key] || NONE) } } })); }
+  /* unmarking keeps the revisions, so a slip of the finger loses nothing */
+  toggleDone = () => this.track(this.current().key, (x) => ({ m: x.m ? 0 : today() }));
+  toggleRevised = () => this.track(this.current().key, (x) => ({ r: x.r.includes(today()) ? x.r.filter((d) => d !== today()) : [...x.r, today()] }));
+  isDone(ci, kind, ii) { return !!(this.state.done[ci + kind + ii] || NONE).m; }
+  tally(ci, kind) { return matn().ch[ci][kind].filter((x, ii) => this.isDone(ci, kind, ii)).length; }
+  tracking() {
+    const all = matn().ch, rows = [], sum = { v: 0, h: 0, ofV: 0, ofH: 0, ch: 0 };
+    all.forEach((c, ci) => {
+      const v = this.tally(ci, 'v'), h = this.tally(ci, 'h');
+      sum.v += v; sum.h += h; sum.ofV += c.v.length; sum.ofH += c.h.length;
+      if (v + h === c.v.length + c.h.length) sum.ch++;
+      ['v', 'h'].forEach((kind) => c[kind].forEach((it, ii) => {
+        if (!this.isDone(ci, kind, ii)) return;
+        const x = this.state.done[ci + kind + ii], last = x.r[x.r.length - 1];
+        const words = pieces(kind === 'v' ? '﴿' + it.q + '﴾' : it.m.join(' '));
+        rows.push({
+          at: Math.max(last || 0, x.m), where: (kind === 'v' ? it.r : 'الحديث ' + it.i) + '، ' + c.o,
+          p: words.slice(0, 10).map((w) => ({ c: w[0].c === 'wk' ? 'wq' : w[0].c, s: this.show(whole(w)) })), more: words.length > 10 ? '…' : '',
+          when: this.history(x), go: () => this.go(ci, kind, ii),
+        });
+      }));
+    });
+    return { sum, rows: rows.sort((a, b) => a.at - b.at) };
+  }
+  history(x) {
+    return x.r.length ? 'آخر مراجعة: ' + ago(x.r[x.r.length - 1]) + '، ' + nRevision(x.r.length) : 'الحفظ: ' + ago(x.m) + '، بلا مراجعة';
+  }
+
   onKey = (e) => {
     const t = e.target, tag = t.tagName;
     if (tag === 'INPUT') return;
     if (e.key === 'Escape' && this.state.menu) return this.setState({ menu: false });
-    if (this.state.view === 'intro') return;
+    if (this.state.view === 'intro' || this.state.view === 'track') return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); this.next(); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); this.prev(); }
     else if (e.key === ' ' && tag !== 'BUTTON' && this.state.mode === 'test') { e.preventDefault(); this.reveal('phrase'); }
@@ -215,7 +267,18 @@ class App extends Component {
     const introGo = (k) => () => this.setState({ view: 'intro', intro: k, menu: false });
     const lines = (p, x) => ({ p: pieces(p.replace(/⟦/g, '[').replace(/⟧/g, ']')).flatMap((w, k) => (k ? [{ c: 'wp', s: ' ' }] : []).concat(draw(w))), size: '1em', weight: /^[٠-٩]+[.)] /.test(p) ? 700 : 400, ink: '#1e2532', ...x });
 
+    const mark = s.done[cur.key] || NONE, kept = this.tally.bind(this), revised = mark.r.includes(today());
+    const total = all.reduce((a, x) => a + x.v.length + x.h.length, 0), kall = all.reduce((a, x, k) => a + kept(k, 'v') + kept(k, 'h'), 0);
+    const share = (n, of) => (of ? (n / of) * 100 : 0) + '%';
+    const isTrack = s.view === 'track', track = isTrack ? this.tracking() : { sum: {}, rows: [] };
+
     return {
+      isTrack, openTrack: () => this.setState({ view: 'track', menu: false }), trackCur: isTrack ? 'true' : undefined,
+      keptAll: ar(kall), total: ar(total), share: share(kall, total),
+      sums: [['الآيات', track.sum.v, track.sum.ofV], ['الأحاديث', track.sum.h, track.sum.ofH], ['الأبواب المكتملة', track.sum.ch, all.length]].map(([t, n, of]) => ({ t, n: ar(n), of: ar(of) })),
+      revise: track.rows, nothingYet: !track.rows.length,
+      isDone: !!mark.m, revised, history: mark.m ? this.history(mark) : '', toggleDone: this.toggleDone, toggleRevised: this.toggleRevised,
+
       appClass: 'app' + (s.hafs ? '' : ' plain'),
       sideClass: 'side' + (s.menu ? ' open' : ''),
       zoom: ZOOM[s.zoom],
@@ -230,7 +293,10 @@ class App extends Component {
       onSearchKey: (e) => { if (e.key === 'Escape') this.setState({ q: '' }); else if (e.key === 'Enter' && results[0]) results[0].go(); },
       listing: !searching, searching, results: results.slice(0, 60),
       found: results.length ? count(results.length, 'نتيجة واحدة', 'نتيجتان', 'نتائج', 'نتيجة') : 'لا نتائج',
-      chapters: all.map((x, k) => ({ n: ar(k + 1), t: x.t, full: x.o + ': ' + x.t, nv: nAya(x.v.length), nh: nHadith(x.h.length), cur: k === s.ci && s.view !== 'intro' ? 'true' : undefined, go: () => this.go(k, 'v', 0) })),
+      chapters: all.map((x, k) => ({ n: ar(k + 1), t: x.t, full: x.o + ': ' + x.t, nv: nAya(x.v.length), nh: nHadith(x.h.length), cur: k === s.ci && s.view !== 'intro' && !isTrack ? 'true' : undefined, go: () => this.go(k, 'v', 0) })).map((x, k) => {
+        const n = kept(k, 'v') + kept(k, 'h'), of = all[k].v.length + all[k].h.length;
+        return { ...x, started: n > 0, kept: n === of ? 'اكتمل حفظه' : 'حُفظ ' + ar(n) + ' من ' + ar(of), share: share(n, of) };
+      }),
       introRows: D.intros.map((x, k) => ({ t: x.t, cur: s.view === 'intro' && s.intro === k ? 'true' : undefined, go: introGo(k) })),
 
       isStage: s.view === 'stage', isEnd: s.view === 'end', isIntro: s.view === 'intro',
@@ -238,7 +304,7 @@ class App extends Component {
       tint: isV ? tintV : tintH, tintV, tintH, tabV: tab(isV), tabH: tab(!isV),
       countV: ar(c.v.length), countH: ar(c.h.length),
       showV: () => this.go(s.ci, 'v', 0), showH: () => this.go(s.ci, 'h', 0),
-      dots: items.map((x, k) => ({ n: isV ? ar(k + 1) : x.i, label: (isV ? 'الآية ' : 'الحديث ') + (isV ? ar(k + 1) : x.i), cur: k === s.ii ? 'true' : undefined, bg: k === s.ii ? '#35425d' : 'transparent', ink: k === s.ii ? '#ffffff' : '#434955', push: k ? '0' : 'auto', go: () => this.go(s.ci, s.kind, k) })),
+      dots: items.map((x, k) => ({ n: isV ? ar(k + 1) : x.i, label: (isV ? 'الآية ' : 'الحديث ') + (isV ? ar(k + 1) : x.i) + (this.isDone(s.ci, s.kind, k) ? '، تمّ الحفظ' : ''), cls: this.isDone(s.ci, s.kind, k) ? 'kept' : '', cur: k === s.ii ? 'true' : undefined, bg: k === s.ii ? '#35425d' : 'transparent', ink: k === s.ii ? '#ffffff' : '#434955', push: k ? '0' : 'auto', go: () => this.go(s.ci, s.kind, k) })),
       pos: ar(s.ii + 1), of: ar(items.length), num: isV ? '' : (cur.it || {}).i,
       fs: fs + 'px', blocks,
       reps: ar(s.reps[cur.key] || 0), hasReps: !!s.reps[cur.key],
@@ -292,6 +358,10 @@ class App extends Component {
                 <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true" style="flex: none"><circle cx="7.5" cy="7.5" r="5.5" stroke="currentColor" stroke-width="2"></circle><path d="M11.6 11.6 15.5 15.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path></svg>
                 <input id="matn-search" type="text" inputmode="search" autocomplete="off" value=${v.q} onInput=${v.onSearch} onKeyDown=${v.onSearchKey} placeholder="كلمة أو رقم حديث" aria-label="البحث في المتن بكلمة أو برقم الحديث" style="flex: 1; min-width: 0; height: 46px; padding: 0; border: 0; outline: 0; background: transparent; color: #1e2532; font-family: inherit; font-size: 16px" />
               </label>
+              <button type="button" class="row summary" aria-current=${v.trackCur} onClick=${v.openTrack}>
+                <span class="summary-line"><b>متابعة الحفظ</b><span>${v.keptAll} من ${v.total}</span></span>
+                <span class="meter" aria-hidden="true"><span style="width: ${v.share}"></span></span>
+              </button>
             </div>
             <div class="thin" ref=${v.setList} style="flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 14px">
               ${v.listing && html`
@@ -301,6 +371,7 @@ class App extends Component {
                     <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px">
                       <span class="two" style="font-family: Amiri, serif; font-size: 18px; line-height: 1.65">${c.t}</span>
                       <span style="font-size: 13px; line-height: 1.6; color: #5a6270">${c.nv}، ${c.nh}</span>
+                      ${c.started && html`<span class="kept-line">${c.kept}<span class="meter" aria-hidden="true"><span style="width: ${c.share}"></span></span></span>`}
                     </span>
                   </button>
                 `)}
@@ -334,16 +405,23 @@ class App extends Component {
                 <button type="button" onClick=${v.showH} aria-pressed=${v.isH} style="min-height: ${v.tabH.h}; padding: 0 22px; border: 0; border-radius: 16px 16px 0 0; background: ${v.tintH}; color: #1e2532; font-size: 18px; font-weight: ${v.tabH.w}">الأحاديث <span style="font-weight: 500; color: #434955">${v.countH}</span></button>
                 <div class="strip thin" ref=${v.setStrip} role="group" aria-label="الانتقال داخل الباب" style="flex: 1 1 200px; min-width: 0; display: flex; overflow-x: auto; padding: 4px">
                   ${v.dots.map((d) => html`
-                    <button type="button" aria-current=${d.cur} onClick=${d.go} aria-label=${d.label} style="flex: none; min-width: 44px; height: 44px; margin-inline-start: ${d.push}; padding: 0 8px; border: 0; border-radius: 9999px; background: ${d.bg}; color: ${d.ink}; font-size: 16px; font-weight: 700">${d.n}</button>
+                    <button type="button" class=${d.cls} aria-current=${d.cur} onClick=${d.go} aria-label=${d.label} style="flex: none; min-width: 44px; height: 44px; margin-inline-start: ${d.push}; padding: 0 8px; border: 0; border-radius: 9999px; background: ${d.bg}; color: ${d.ink}; font-size: 16px; font-weight: 700">${d.n}</button>
                   `)}
                 </div>
               </div>
 
-              <section aria-label="العرض" onTouchStart=${v.touchStart} onTouchEnd=${v.touchEnd} style="flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 24px; background: ${v.tint}; box-shadow: 0 2px 6px -2px rgba(35,43,60,.06), 0 12px 30px -6px rgba(35,43,60,.1)">
-                <p class="where" aria-live="polite" style="flex: none; margin: 0; padding: 20px 28px 0; font-size: 17px; line-height: 1.5; font-weight: 700; color: #35425d">
-                  ${v.isV && html`الآية ${v.pos} من ${v.of}`}
-                  ${v.isH && html`الحديث ${v.num}`}
-                </p>
+              <section class="card" aria-label="العرض" onTouchStart=${v.touchStart} onTouchEnd=${v.touchEnd} style="flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 24px; background: ${v.tint}; box-shadow: 0 2px 6px -2px rgba(35,43,60,.06), 0 12px 30px -6px rgba(35,43,60,.1)">
+                <div class="track">
+                  <p class="where" aria-live="polite" style="flex: none; margin: 0; font-size: 17px; line-height: 1.5; font-weight: 700; color: #35425d">
+                    ${v.isV && html`الآية ${v.pos} من ${v.of}`}
+                    ${v.isH && html`الحديث ${v.num}`}
+                  </p>
+                  <span class="history">${v.history}</span>
+                  <div class="marks">
+                    ${v.isDone && html`<button type="button" class="mark" aria-pressed=${v.revised} onClick=${v.toggleRevised}>${tick}مراجعة اليوم</button>`}
+                    <button type="button" class="mark" aria-pressed=${v.isDone} onClick=${v.toggleDone}>${tick}تمّ الحفظ</button>
+                  </div>
+                </div>
 
                 <div class="pane thin" ref=${v.setPane} style="flex: 1; min-height: 0; overflow-y: auto; display: flex; padding: 8px 56px 24px">
                   <div class="sheet" style="--fs: ${v.fs}; width: 100%; max-width: 860px; margin: auto">
@@ -398,6 +476,28 @@ class App extends Component {
                 <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 12px">
                   <button type="button" class="soft" onClick=${v.prev} style="min-height: 52px; padding: 0 22px; border: 0; border-radius: 10px; background: #ffffff; color: #35425d; font-size: 17px; font-weight: 700">السابق</button>
                   <button type="button" class="go" onClick=${v.restart} style="min-height: 52px; padding: 0 24px; border: 0; border-radius: 10px; background: #35425d; color: #ffffff; font-size: 17px; font-weight: 700">العودة إلى الباب الأول</button>
+                </div>
+              </section>
+            `}
+
+            ${v.isTrack && html`
+              <section class="progress">
+                <div class="progress-head">
+                  <h2>متابعة الحفظ</h2>
+                  <button type="button" class="soft outline" onClick=${v.backToStage}>العودة إلى الحفظ</button>
+                </div>
+                <div class="progress-body thin" ref=${v.setPane}>
+                  <p class="progress-total">حفظت ${v.keptAll} من ${v.total}</p>
+                  <div class="meter big" aria-hidden="true"><span style="width: ${v.share}"></span></div>
+                  <dl class="sums">${v.sums.map((x) => html`<div><dt>${x.t}</dt><dd>${x.n} <span>من ${x.of}</span></dd></div>`)}</dl>
+                  <h3>للمراجعة، الأقدم أولًا</h3>
+                  ${v.nothingYet && html`<p class="hint">إذا حفظت آية أو حديثًا فاضغط «تمّ الحفظ»، ليظهر هنا للمراجعة.</p>`}
+                  ${v.revise.map((r) => html`
+                    <button type="button" class="row revise" onClick=${r.go}>
+                      <span class="revise-top"><b>${r.where}</b><span>${r.when}</span></span>
+                      <span class="revise-text">${r.p.map((g) => html`<span class=${g.c}>${g.s}</span> `)}${r.more}</span>
+                    </button>
+                  `)}
                 </div>
               </section>
             `}
