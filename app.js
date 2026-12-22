@@ -47,30 +47,51 @@ const NONE = { m: 0, r: [] };
 /* The reader's place, tracking, repetition counts and text size stay on their own device. Saved data that no longer fits the text is dropped. */
 const STORE = 'minhaj-matn';
 function load() {
-  const out = {};
-  try {
-    const d = JSON.parse(localStorage.getItem(STORE)), all = matn().ch;
-    const has = (ci, kind, ii) => (kind === 'v' || kind === 'h') && !!(all[ci] && all[ci][kind][ii]);
-    if (!d) return out;
-    if (Number.isInteger(d.ci) && Number.isInteger(d.ii) && has(d.ci, d.kind, d.ii)) Object.assign(out, { ci: d.ci, kind: d.kind, ii: d.ii });
-    if (Number.isInteger(d.zoom) && ZOOM[d.zoom]) out.zoom = d.zoom;
-    const known = (key) => { const m = /^(\d+)([vh])(\d+)$/.exec(key); return !!m && has(m[1], m[2], m[3]); };
-    const day = (n) => Number.isInteger(n) && n > 0;
-    out.reps = {};
-    Object.entries(d.reps || {}).forEach(([key, n]) => { if (known(key) && day(n)) out.reps[key] = n; });
-    out.done = {};
-    Object.entries(d.done || {}).forEach(([key, x]) => { if (known(key) && x) out.done[key] = { m: day(x.m) ? x.m : 0, r: Array.isArray(x.r) ? x.r.filter(day) : [] }; });
-  } catch (e) { /* storage blocked or unreadable: start afresh */ }
+  try { return clean(JSON.parse(localStorage.getItem(STORE))); } catch (e) { return {}; /* storage blocked or unreadable: start afresh */ }
+}
+function clean(d) {
+  const out = {}, all = matn().ch;
+  const has = (ci, kind, ii) => (kind === 'v' || kind === 'h') && !!(all[ci] && all[ci][kind][ii]);
+  if (!d) return out;
+  if (Number.isInteger(d.ci) && Number.isInteger(d.ii) && has(d.ci, d.kind, d.ii)) Object.assign(out, { ci: d.ci, kind: d.kind, ii: d.ii });
+  if (Number.isInteger(d.zoom) && ZOOM[d.zoom]) out.zoom = d.zoom;
+  const known = (key) => { const m = /^(\d+)([vh])(\d+)$/.exec(key); return !!m && has(m[1], m[2], m[3]); };
+  const day = (n) => Number.isInteger(n) && n > 0;
+  out.reps = {};
+  Object.entries(d.reps || {}).forEach(([key, n]) => { if (known(key) && day(n)) out.reps[key] = n; });
+  out.done = {};
+  Object.entries(d.done || {}).forEach(([key, x]) => { if (known(key) && x) out.done[key] = { m: day(x.m) ? x.m : 0, r: Array.isArray(x.r) ? x.r.filter(day) : [] }; });
   return out;
 }
 function save({ ci, kind, ii, zoom, reps, done }) {
   try { localStorage.setItem(STORE, JSON.stringify({ ci, kind, ii, zoom, reps, done })); } catch (e) { /* storage blocked or full */ }
 }
 
+/* a backup is a file holding the saved data. Restoring adds it to what is on the device, so nothing already tracked is lost */
+function backup({ ci, kind, ii, zoom, reps, done }) {
+  const d = new Date(), date = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+  const a = document.createElement('a'), url = URL.createObjectURL(new Blob([JSON.stringify({ app: STORE, ci, kind, ii, zoom, reps, done })], { type: 'application/json' }));
+  a.href = url;
+  a.download = STORE + '-' + date + '.json';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+function merge(s, d) {
+  const done = { ...s.done }, reps = { ...s.reps };
+  Object.entries(d.done).forEach(([key, x]) => {
+    const y = done[key] || NONE;
+    done[key] = { m: x.m && y.m ? Math.min(x.m, y.m) : x.m || y.m, r: [...new Set([...y.r, ...x.r])].sort((a, b) => a - b) };
+  });
+  Object.entries(d.reps).forEach(([key, n]) => { reps[key] = Math.max(n, reps[key] || 0); });
+  return { done, reps };
+}
+
 const tick = html`<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8.5" stroke="currentColor" stroke-width="2"></circle><path class="tick" d="M6 10.4l2.8 2.8L14.2 7.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg>`;
 
 class App extends Component {
-  state = { view: 'stage', ci: 0, kind: 'v', ii: 0, mode: 'read', shown: 0, peek: {}, odd: false, zoom: 2, reps: {}, done: {}, q: '', menu: false, intro: 0, full: false, hafs: true, ...load() };
+  state = { view: 'stage', ci: 0, kind: 'v', ii: 0, mode: 'read', shown: 0, peek: {}, odd: false, zoom: 2, reps: {}, done: {}, q: '', menu: false, intro: 0, full: false, hafs: true, note: '', before: null, ...load() };
 
   setPane = (el) => { this.pane = el; };
   setStrip = (el) => { this.strip = el; };
@@ -92,7 +113,7 @@ class App extends Component {
     const { done, reps } = load();
     if (!done) return;
     this.synced = true;
-    this.setState({ done, reps });
+    this.setState({ done, reps, note: '', before: null });
   }
   /* after a move: back to the top of the text, and keep the current number and chapter in sight */
   place() {
@@ -160,6 +181,25 @@ class App extends Component {
     });
     return { sum, rows: rows.sort((a, b) => a.at - b.at) };
   }
+  setFile = (el) => { this.file = el; };
+  restore = async (e) => {
+    const input = e.target, file = input.files[0];
+    if (!file) return;
+    let d = null;
+    try { d = JSON.parse(await file.text()); } catch (err) { /* not a backup: d stays null */ }
+    input.value = '';
+    if (!d || d.app !== STORE) return this.setState({ note: 'تعذّرت الاستعادة: هذا الملف ليس نسخة احتياطية من هذا الموقع.', before: null });
+    let got;
+    try { got = clean(d); } catch (err) { return this.setState({ note: 'تعذّرت الاستعادة: الملف تالف.', before: null }); }
+    this.setState((s) => {
+      const { ci, kind, ii, zoom, done, reps } = s, next = merge(s, got), same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+      if (same(next.done, done) && same(next.reps, reps)) return { note: 'كل ما في هذا الملف موجود هنا من قبل.', before: null };
+      /* a device with nothing tracked yet also takes the place and text size */
+      const fresh = !Object.keys(done).length && !Object.keys(reps).length;
+      return { ...(fresh ? got : {}), ...next, note: 'تمت الاستعادة، وأُضيف ما في الملف إلى تقدّمك هنا.', before: { ci, kind, ii, zoom, done, reps } };
+    });
+  };
+  undoRestore = () => this.setState((s) => ({ ...s.before, before: null, note: 'أُلغيت الاستعادة.' }));
   history(x) {
     return x.r.length ? 'آخر مراجعة: ' + ago(x.r[x.r.length - 1]) + '، ' + nRevision(x.r.length) : 'الحفظ: ' + ago(x.m) + '، بلا مراجعة';
   }
@@ -273,10 +313,12 @@ class App extends Component {
     const isTrack = s.view === 'track', track = isTrack ? this.tracking() : { sum: {}, rows: [] };
 
     return {
-      isTrack, openTrack: () => this.setState({ view: 'track', menu: false }), trackCur: isTrack ? 'true' : undefined,
+      isTrack, openTrack: () => this.setState({ view: 'track', menu: false, note: '', before: null }), trackCur: isTrack ? 'true' : undefined,
       keptAll: ar(kall), total: ar(total), share: share(kall, total),
       sums: [['الآيات', track.sum.v, track.sum.ofV], ['الأحاديث', track.sum.h, track.sum.ofH], ['الأبواب المكتملة', track.sum.ch, all.length]].map(([t, n, of]) => ({ t, n: ar(n), of: ar(of) })),
       revise: track.rows, nothingYet: !track.rows.length,
+      backup: () => backup(s), nothingSaved: !Object.keys(s.done).length && !Object.keys(s.reps).length,
+      setFile: this.setFile, pickFile: () => this.file.click(), restore: this.restore, note: s.note, canUndo: !!s.before, undoRestore: this.undoRestore,
       isDone: !!mark.m, revised, history: mark.m ? this.history(mark) : '', toggleDone: this.toggleDone, toggleRevised: this.toggleRevised,
 
       appClass: 'app' + (s.hafs ? '' : ' plain'),
@@ -490,6 +532,14 @@ class App extends Component {
                   <p class="progress-total">حفظت ${v.keptAll} من ${v.total}</p>
                   <div class="meter big" aria-hidden="true"><span style="width: ${v.share}"></span></div>
                   <dl class="sums">${v.sums.map((x) => html`<div><dt>${x.t}</dt><dd>${x.n} <span>من ${x.of}</span></dd></div>`)}</dl>
+                  <h3>النسخة الاحتياطية</h3>
+                  <p class="hint">تقدّمك محفوظ في هذا المتصفح وحده. احفظه في ملف لتستعيده إذا حُذفت بيانات المتصفح، أو لتنقله إلى جهاز آخر.</p>
+                  <div class="backup">
+                    <button type="button" class="soft outline" onClick=${v.backup} disabled=${v.nothingSaved}>حفظ نسخة</button>
+                    <button type="button" class="soft outline" onClick=${v.pickFile}>استعادة من ملف</button>
+                    <input type="file" ref=${v.setFile} onChange=${v.restore} hidden aria-label="ملف النسخة الاحتياطية" />
+                  </div>
+                  <div class="notice" role="status">${v.note}${v.canUndo && html`<button type="button" class="soft" onClick=${v.undoRestore}>تراجع</button>`}</div>
                   <h3>للمراجعة، الأقدم أولًا</h3>
                   ${v.nothingYet && html`<p class="hint">إذا حفظت آية أو حديثًا فاضغط «تمّ الحفظ»، ليظهر هنا للمراجعة.</p>`}
                   ${v.revise.map((r) => html`
